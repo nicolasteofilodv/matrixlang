@@ -1,7 +1,7 @@
 """Canonical source rendering: syntax tree in, source text out.
 
 One emitter serves both faces (design S4-5). The walk is identical; a
-face table maps the 49 glyph slots at emission time, so identifiers,
+face table maps the 56 glyph slots at emission time, so identifiers,
 string contents, and comment text bypass the table BY CONSTRUCTION —
 the reason this is not textual substitution, which would corrupt the
 digit in `x2` and the keyword inside "trace".
@@ -15,17 +15,21 @@ per block depth, one statement per line, single spaces around binary
 operators, no blank lines, trailing comments after two spaces.
 """
 
+from decimal import Decimal
+
 from matrixlang.glyphs import GLYPHS
 from matrixlang.nodes import (
     Call,
     DictLiteral,
     ExprStmt,
     FunctionDef,
+    Glitch,
     Index,
     IndexAssign,
     JackIn,
     ListLiteral,
     Return,
+    Wake,
     Assign,
     Binary,
     BoolLiteral,
@@ -53,6 +57,7 @@ _OPS: dict[TokenType, str] = {
     TokenType.MINUS: "-",
     TokenType.STAR: "*",
     TokenType.SLASH: "/",
+    TokenType.PERCENT: "%",
     TokenType.EQ: "==",
     TokenType.NEQ: "!=",
     TokenType.LT: "<",
@@ -67,6 +72,15 @@ _OPS: dict[TokenType, str] = {
     TokenType.FORK: "fork",
     TokenType.KEYMAKER: "keymaker",
     TokenType.ORACLE: "oracle",
+    TokenType.FOLD: "fold",
+    TokenType.TRIM: "trim",
+    TokenType.CLEAVE: "cleave",
+    TokenType.MASK: "mask",
+    TokenType.MERGE: "merge",
+    TokenType.FLIP: "flip",
+    TokenType.INVERT: "invert",
+    TokenType.UPLINK: "uplink",
+    TokenType.DOWNLINK: "downlink",
 }
 
 # Precedence levels, loosest to tightest (language spec §4). Parens are
@@ -77,29 +91,40 @@ _LEVEL: dict[TokenType, int] = {
     # twice: this structure is what decides where parentheses go, and an
     # off-by-one here changes what a program means without failing
     # loudly anywhere else.
-    TokenType.FORK: 1,
-    TokenType.SPLICE: 2,
-    TokenType.EQ: 4,
-    TokenType.NEQ: 4,
-    TokenType.LT: 5,
-    TokenType.GT: 5,
-    TokenType.LTE: 5,
-    TokenType.GTE: 5,
+    TokenType.MERGE: 1,
+    TokenType.FLIP: 2,
+    TokenType.FORK: 3,
+    TokenType.SPLICE: 4,
+    TokenType.MASK: 5,
+    TokenType.EQ: 7,
+    TokenType.NEQ: 7,
+    TokenType.LT: 8,
+    TokenType.GT: 8,
+    TokenType.LTE: 8,
+    TokenType.GTE: 8,
     # `oracle` parses at the comparison level (parser._COMPARISON_OPS), so
     # it shares that level here -- a different number would parenthesise
     # `d oracle "a" == true` differently than the parser groups it.
-    TokenType.ORACLE: 5,
-    TokenType.PLUS: 6,
-    TokenType.MINUS: 6,
-    TokenType.STAR: 7,
-    TokenType.SLASH: 7,
+    TokenType.ORACLE: 8,
+    # `cleave` has a rung of its own (parser._CLEAVE_OPS) between
+    # comparison and the shifts.
+    TokenType.CLEAVE: 9,
+    TokenType.UPLINK: 10,
+    TokenType.DOWNLINK: 10,
+    TokenType.PLUS: 11,
+    TokenType.MINUS: 11,
+    TokenType.STAR: 12,
+    TokenType.SLASH: 12,
+    # Same rung as `*` and `/` -- parser._FACTOR_OPS puts all three
+    # together, as Python does.
+    TokenType.PERCENT: 12,
 }
 # `unplug` is unary, so it is a constant rather than a _LEVEL entry — but
 # unlike `-` and `length` it binds LOOSER than every binary operator
-# except fork and splice.
-_NOT_LEVEL = 3
-_UNARY_LEVEL = 8
-_ATOM_LEVEL = 9
+# in the logical/bitwise prefix, but tighter than equality.
+_NOT_LEVEL = 6
+_UNARY_LEVEL = 13
+_ATOM_LEVEL = 14
 # A call is postfix and binds tighter than every operator, including unary
 # minus: -f(1) is -(f(1)), never (-f)(1). That makes it an atom for
 # parenthesisation purposes, and saying so is better than the two constants
@@ -214,6 +239,10 @@ def _statement(stmt: Stmt, depth: int, face: Face, lines: list[str]) -> None:
         lines.append(pad + head + _trail(stmt, face))
     elif isinstance(stmt, ExprStmt):
         lines.append(pad + _expression(stmt.value, 0, face) + _trail(stmt, face))
+    elif isinstance(stmt, Wake):
+        lines.append(pad + _map(face, "wake") + _trail(stmt, face))
+    elif isinstance(stmt, Glitch):
+        lines.append(pad + _map(face, "glitch") + _trail(stmt, face))
     else:
         raise AssertionError(f"unhandled statement node: {type(stmt).__name__}")
 
@@ -263,12 +292,15 @@ def _emit(expr: Expr, face: Face) -> tuple[str, int]:
             TokenType.DECODE,
             TokenType.ENCODE,
             TokenType.KEYMAKER,
+            TokenType.FOLD,
+            TokenType.TRIM,
+            TokenType.INVERT,
         ):
             # A word operator needs a separator or `length xs` renders as
             # `lengthxs` and re-lexes as one identifier — a silent change
             # of meaning, which is exactly what §4.3 exists to catch.
-            # `decode`, `encode`, and `keymaker` are the same shape and
-            # share the rule.
+            # `decode`, `encode`, `keymaker`, `fold` and `trim` are the
+            # same shape and share the rule.
             return _map(face, _OPS[expr.op]) + " " + operand, _UNARY_LEVEL
         return _map(face, "-") + operand, _UNARY_LEVEL
     if isinstance(expr, Call):
@@ -327,10 +359,17 @@ def _emit(expr: Expr, face: Face) -> tuple[str, int]:
     raise AssertionError(f"unhandled expression node: {type(expr).__name__}")
 
 
-def _number(value: int, face: Face) -> str:
-    # §6.2: digits map per-digit, positionally. NumberLiteral values are
-    # non-negative — a minus sign is a Unary node, never part of a number.
-    return "".join(_map(face, digit) for digit in str(value))
+def _number(value: Decimal, face: Face) -> str:
+    # §6.2: digits map per-digit, positionally, and the point is one more
+    # slot in the same table. format(value, "f") rather than str(): str
+    # emits scientific notation past certain exponents, which would not
+    # re-lex. NumberLiteral values are non-negative — a minus sign is a
+    # Unary node, never part of a number.
+    #
+    # The text is what matters, not the value: Decimal("2.50") equals
+    # Decimal("2.5"), so dropping a trailing zero here would still satisfy
+    # the round-trip property while changing what the program means.
+    return "".join(_map(face, ch) for ch in format(value, "f"))
 
 
 def _string(value: str) -> str:

@@ -108,6 +108,51 @@ test("a face that renders clears the diagnostic left by one that did not", () =>
   );
 });
 
+test("translating Python sets the editor's source on success", () => {
+  const page = loadPlayground();
+  page.setGlue({
+    translate_python: (source) => ({ ok: true, source: `SOURCE(${source})` }),
+    glyph: (source) => ({ ok: true, glyph: `GLYPH(${source})` }),
+  });
+
+  page.type("editor", "trace 1");
+  page.el("editor-face").click();
+  page.el("python-source").value = "print(1)";
+  page.el("translate").click();
+
+  assert.equal(page.el("editor").value, "SOURCE(print(1))");
+  assert.equal(page.el("miss").hidden, true);
+  // Setting .value fires no input event, so this path has to withdraw the
+  // face itself -- same contract writeProgram() already keeps.
+  assert.equal(
+    page.el("editor-glyph").hidden,
+    true,
+    "the face survived a program the reader did not type",
+  );
+});
+
+test("every refusal is rendered into the miss slot, not just the first", () => {
+  const page = loadPlayground();
+  page.setGlue({
+    translate_python: () => ({
+      ok: false,
+      refusals: [
+        { reason: "no import statements", line: 1, column: 1, idiom: "" },
+        { reason: "no while/else", line: 4, column: 3, idiom: "for-else" },
+      ],
+    }),
+  });
+
+  page.el("python-source").value = "import os\n";
+  page.el("translate").click();
+
+  assert.equal(page.el("miss").hidden, false);
+  assert.equal(
+    page.el("miss").textContent,
+    "line 1: no import statements\nline 4: no while/else — for-else",
+  );
+});
+
 test("a failed boot leaves no control looking usable", async () => {
   const page = loadPlayground();
   page.setGlobal("loadPyodide", () => Promise.reject(new Error("blocked")));
@@ -120,10 +165,12 @@ test("a failed boot leaves no control looking usable", async () => {
   assert.equal(page.el("miss").hidden, false);
   assert.match(page.el("miss").textContent, /could not load/);
 
-  for (const id of [
-    "write", "run", "ask-operator", "editor-face", "cascade-face",
-    "translit-latin", "translit-glyphs", "program-input",
-  ]) {
+  // Read from playground.js's own list rather than a copy kept here — a
+  // copy cannot catch a missing id, since it would just as happily miss it
+  // too. This is literally how it failed once: "python-source" and
+  // "translate" were added to GATED_CONTROL_IDS without a matching update
+  // to a hardcoded list here, and nothing caught it.
+  for (const id of page.playground.GATED_CONTROL_IDS) {
     assert.equal(page.el(id).disabled, true, `${id} is still live after a failed boot`);
   }
 
@@ -150,10 +197,9 @@ test("boot() fails then succeeds re-enables every gated control", async () => {
 
   await page.playground.boot();
 
-  const gated = [
-    "write", "run", "ask-operator", "editor-face", "cascade-face",
-    "translit-latin", "translit-glyphs", "program-input",
-  ];
+  // Same reasoning as the test above: read the real list rather than a
+  // second copy of it, so a new gated id is covered the moment it is added.
+  const gated = page.playground.GATED_CONTROL_IDS;
   for (const id of gated) {
     assert.equal(page.el(id).disabled, true, `${id} is still live after a failed boot`);
   }
@@ -363,4 +409,103 @@ test("a program that asks forever is stopped rather than prompting forever", () 
   assert.match(page.el("miss").textContent, /more than 100 answers/);
   // The first run plus one per answer, and then it stops asking.
   assert.equal(calls.length, 101, "the cap fired at the wrong round");
+});
+
+// ---- the console (phase 1 of the one-screen redesign) ----
+//
+// The cascade is the look; the console is where a result can be READ. It
+// holds every output event as Latin text, once, in order — the same "only
+// what is new" rule the cascade follows, for the same reason: a re-run
+// repeats earlier output by design.
+
+test("a run prints every output event into the console, one per line", () => {
+  const page = loadPlayground();
+  page.setGlue({
+    run: () => [
+      { kind: "statement", source: "S", latin: "S" },
+      { kind: "output", text: "3", glyphs: "G" },
+      { kind: "output", text: "wake up, Neo", glyphs: "G" },
+    ],
+  });
+
+  page.el("editor").value = "trace 3";
+  page.el("run").click();
+
+  assert.equal(page.el("output").textContent, "3\nwake up, Neo");
+  assert.equal(page.el("output-status").textContent, "done · 2 lines");
+});
+
+test("answering does not print the earlier output into the console twice", () => {
+  const page = loadPlayground();
+  let round = 0;
+  page.setGlue({
+    run: () => {
+      round += 1;
+      return round === 1
+        ? [{ kind: "output", text: "name?", glyphs: "G" }, { kind: "needs_input" }]
+        : [
+            { kind: "output", text: "name?", glyphs: "G" },
+            { kind: "output", text: "hello ana", glyphs: "G" },
+          ];
+    },
+  });
+
+  page.el("editor").value = "trace jackin";
+  page.el("run").click();
+  assert.equal(page.el("output-status").textContent, "waiting for input");
+  page.el("answer").value = "ana";
+  page.el("answer-send").click();
+
+  assert.equal(page.el("output").textContent, "name?\nhello ana");
+  assert.equal(page.el("output-status").textContent, "done · 2 lines");
+});
+
+test("a run error lands in the console, not in the miss slot", () => {
+  const page = loadPlayground();
+  page.setGlue({
+    run: () => [
+      { kind: "output", text: "1", glyphs: "G" },
+      { kind: "error", message: "[line 4, column 9] cannot add number and string" },
+    ],
+  });
+
+  page.el("editor").value = "x";
+  page.el("run").click();
+
+  assert.equal(page.el("output").textContent, "1");
+  assert.equal(page.el("output-error").hidden, false);
+  assert.equal(page.el("output-error").textContent, "[line 4, column 9] cannot add number and string");
+  assert.equal(page.el("output-status").textContent, "stopped · 1 line");
+  assert.equal(page.el("miss").hidden, true, "a run error was also put in the miss slot");
+});
+
+test("a new run clears the console and any error the last one left", () => {
+  const page = loadPlayground();
+  let fail = true;
+  page.setGlue({
+    run: () =>
+      fail
+        ? [{ kind: "output", text: "old", glyphs: "G" }, { kind: "error", message: "boom" }]
+        : [{ kind: "output", text: "new", glyphs: "G" }],
+  });
+
+  page.el("editor").value = "x";
+  page.el("run").click();
+  fail = false;
+  page.el("run").click();
+
+  assert.equal(page.el("output").textContent, "new");
+  assert.equal(page.el("output-error").hidden, true, "a stale error outlived its run");
+  assert.equal(page.el("output-status").textContent, "done · 1 line");
+});
+
+test("a program that prints nothing says so instead of leaving a blank console", () => {
+  const page = loadPlayground();
+  page.setGlue({ run: () => [{ kind: "statement", source: "S", latin: "S" }] });
+
+  page.el("editor").value = "construct xs = [1]";
+  page.el("run").click();
+
+  assert.equal(page.el("output").textContent, "");
+  assert.equal(page.el("output-status").textContent, "done · printed nothing");
 });
